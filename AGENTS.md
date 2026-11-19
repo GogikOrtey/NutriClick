@@ -121,7 +121,7 @@ main.py
 - `sort` v3: JSON `[{"field":"…","direction":"asc"}]`.
 - `emoji` только внутри `details_json`; при чтении поднимается в плоское поле для UI.
 - Enum как в боте: `gender` male/female, `goal` weight_loss/muscle_gain/maintain.
-- Retention: `FOOD_LOG_RETENTION_DAYS=100`; cleanup list `where (logged_date,lt,cutoff)` + bulk DELETE батчами по 100 id.
+- Retention: `FOOD_LOG_RETENTION_DAYS=100`; cleanup list `where (logged_date,lt,cutoff)` + bulk DELETE пачками по `NOCODB_BULK_MAX=10` (больше — HTTP 422 `ERR_MAX_PAYLOAD_LIMIT_EXCEEDED`).
 
 ### `requests_DB_test.py`
 
