@@ -37,6 +37,9 @@ TABLE_REMINDERS = "m04n35tamrsu1wn"
 
 # Сколько дней хранить food_logs (по logged_date). Используется cleanup-лупом.
 FOOD_LOG_RETENTION_DAYS = 100
+# Лимит NocoDB Data API v3 на число записей в одном bulk-запросе.
+# Больше — HTTP 422 ERR_MAX_PAYLOAD_LIMIT_EXCEEDED. Используется cleanup DELETE.
+NOCODB_BULK_MAX = 10
 
 API_KEY = os.getenv("NOCODB_SKYNODE_API_KEY", "").strip()
 
@@ -643,13 +646,14 @@ def delete_food_log(
 
 
 # Удаляет food_logs с logged_date старше days дней (UTC today − days).
-# List по where + bulk DELETE батчами. Возвращает число удалённых.
+# List по where + bulk DELETE пачками не больше NOCODB_BULK_MAX.
+# Возвращает число удалённых.
 # Используется food_logs_cleanup_loop в main.py и requests_DB_test.
 def delete_food_logs_older_than(
     days: int = FOOD_LOG_RETENTION_DAYS,
     *,
     page_size: int = 200,
-    delete_batch_size: int = 100,
+    delete_batch_size: int = NOCODB_BULK_MAX,
 ) -> int:
     if days < 1:
         raise ValueError("days must be >= 1")
@@ -685,9 +689,10 @@ def delete_food_logs_older_than(
     if not ids:
         return 0
 
+    batch_size = max(1, min(int(delete_batch_size), NOCODB_BULK_MAX))
     deleted = 0
-    for i in range(0, len(ids), delete_batch_size):
-        batch = ids[i : i + delete_batch_size]
+    for i in range(0, len(ids), batch_size):
+        batch = ids[i : i + batch_size]
         call_api(
             "DELETE",
             records_url(TABLE_FOOD_LOGS),
