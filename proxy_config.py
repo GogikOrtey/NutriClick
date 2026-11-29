@@ -1,17 +1,19 @@
 """
-proxy_config.py — точечный HTTPS-прокси для Telegram и Gemini.
+proxy_config.py — точечный HTTPS-прокси для Telegram, Gemini и DeepSeek.
 
 Зачем нужен файл
 ----------------
-На VPS (SkyNode) api.telegram.org и Gemini недоступны «напрямую»; локальный
-mihomo слушает http://127.0.0.1:7890. NocoDB / SMTP / Nominatim должны ходить
-без прокси — поэтому НЕ ставим HTTP_PROXY/HTTPS_PROXY/ALL_PROXY на весь процесс.
+На VPS (SkyNode) api.telegram.org, Gemini и DeepSeek недоступны «напрямую»;
+локальный mihomo слушает http://127.0.0.1:7890. NocoDB / SMTP / Nominatim
+должны ходить без прокси — поэтому НЕ ставим HTTP_PROXY/HTTPS_PROXY/ALL_PROXY
+на весь процесс.
 
 Как устроен файл
 ----------------
 1. Чтение OUTBOUND_HTTPS_PROXY / TELEGRAM_PROXY / GEMINI_HTTPS_PROXY из .env.
-2. get_telegram_proxy / get_gemini_proxy — URL или None (локальный запуск без прокси).
+2. get_telegram_proxy / get_gemini_proxy / get_outbound_https_proxy — URL или None.
 3. make_gemini_client — google-genai Client с httpx proxy только для этого клиента.
+   DeepSeek (food_recognition) берёт get_outbound_https_proxy сам, через httpx.
 """
 
 from __future__ import annotations
@@ -47,6 +49,12 @@ def get_telegram_proxy() -> str | None:
 # Используется в make_gemini_client.
 def get_gemini_proxy() -> str | None:
     return _env_nonempty("GEMINI_HTTPS_PROXY", "OUTBOUND_HTTPS_PROXY")
+
+
+# Общий исходящий прокси (VPS mihomo) или None. Без алиаса GEMINI_HTTPS_PROXY.
+# Используется DeepSeek в food_recognition — тот же маршрут, что в Fitness Bot.
+def get_outbound_https_proxy() -> str | None:
+    return _env_nonempty("OUTBOUND_HTTPS_PROXY")
 
 
 # Создаёт genai.Client; при заданном прокси — только через него (trust_env=False).

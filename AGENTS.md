@@ -13,7 +13,7 @@ NutriClick/
 ├── main.py                # Точка входа: /start, меню, обёртки БД, роутеры 
 ├── app_logging.py         # Логи: консоль + logs/bot.log (ротация)
 ├── error_notify.py        # Ошибки → лог + SMTP-письмо 🟨⬛🍎 на FEEDBACK_TO_EMAIL
-├── proxy_config.py        # Точечный HTTPS-прокси для Telegram + Gemini (VPS)
+├── proxy_config.py        # Точечный HTTPS-прокси для Telegram, Gemini и DeepSeek (VPS)
 ├── db_nocodb.py           # Клиент NocoDB Data API v3 (users / food_logs / reminders)
 ├── initial_survey.py      # Первичный опрос: профиль → цель → timezone → ккал
 ├── food_recognition.py    # FSM-флоу распознавания еды (Gemini + confirm UI)
@@ -141,15 +141,16 @@ main.py
 
 ### `proxy_config.py`
 
-- Точечный прокси только для Telegram и Gemini (VPS mihomo без TUN).
+- Точечный прокси для Telegram, Gemini и DeepSeek (VPS mihomo без TUN).
 - Env: `OUTBOUND_HTTPS_PROXY`, алиасы `TELEGRAM_PROXY` / `GEMINI_HTTPS_PROXY`.
 - `make_gemini_client`: `HttpOptions(client_args={proxy, trust_env=False})` — без глобального proxy env.
+- DeepSeek: `get_outbound_https_proxy()` — только `OUTBOUND_HTTPS_PROXY`, без алиаса Gemini.
 - NocoDB (`urllib`), SMTP, Nominatim (`geopy`) — **без** этого прокси.
 
 ### `food_recognition.py`
 
-- Клиент Gemini через `make_gemini_client` (прокси на VPS).
-- `_generate_with_fallback`: промежуточные сбои моделей (503/504 и т.п.) — только `logger.warning`, без письма; на почту уходит, когда все попытки исчерпаны и хендлер зовёт `report_service_problem` (пустой/неразобранный ответ). Принимает `response_schema` (FoodResult / FoodLogEditResult).
+- Клиент Gemini через `make_gemini_client` (прокси на VPS). DeepSeek — httpx, ключ `DEEPSEEK_API_KEY_MAIN`, модель `deepseek-flash`, база `https://api.deepseek.com/v1`.
+- Очередь `_generate_with_fallback`: `gemini-flash-latest` → `gemini-3.5-flash` → `deepseek-flash` → `gemini-3.1-flash-lite` → `gemini-2.5-flash`. Пустой ответ и JSON не по схеме не обрывают очередь (warning в лог). Письмо — когда все попытки дали None и хендлер зовёт `report_service_problem`. Схема: FoodResult / FoodLogEditResult. Фото для DeepSeek — локальный JPEG base64, не Files API.
 - `analyze_food_log_edit` + `parse_food_log_edit`: свободная текстовая правка записи дневника (status applied/unclear/irrelevant) → UPDATE в main.
 - Фото перед Files API: `prepare_image_for_gemini` (Pillow) — EXIF-ориентация, длинная сторона ≤1024px, JPEG q=80; вызывается из `download_photo_temp`.
 - Без изменений флоу Gemini/FSM распознавания; `persist_confirmed_food` → консоль + `on_food_saved` (INSERT в main); после «Учтено ✅» → `notify_after_food_ack` / `on_after_food_ack` (reminders).
@@ -161,8 +162,9 @@ main.py
 | Переменная | Назначение |
 |---|---|
 | `GEMINI_API_KEY` | Ключ Google AI Studio / Gemini |
+| `DEEPSEEK_API_KEY_MAIN` | Ключ DeepSeek, 3-я попытка распознавания еды (`deepseek-flash`). Опц. `DEEPSEEK_API_BASE` |
 | `TELEGRAM_BOT_API_KEY` | Токен бота @nutrisnap_ultra_bot (BotFather) |
-| `OUTBOUND_HTTPS_PROXY` | Общий локальный прокси для TG+Gemini (VPS: `http://127.0.0.1:7890`) |
+| `OUTBOUND_HTTPS_PROXY` | Общий локальный прокси для TG, Gemini и DeepSeek (VPS: `http://127.0.0.1:7890`) |
 | `TELEGRAM_PROXY` | Опц. алиас прокси только для aiogram |
 | `GEMINI_HTTPS_PROXY` | Опц. алиас прокси только для google-genai |
 | `FEEDBACK_TO_EMAIL` | Куда слать отзывы и письма об ошибках (по умолчанию gog.ortey@yandex.ru) |
@@ -266,7 +268,7 @@ main.py
 - Известный сбой (2026-08-24): Actions упал на `deploy.sh` из‑за `.reminder_pending_meal.json` = каталог (root, с 2026-07-30); git на VPS обновился, контейнер остался со старым `BOT_VERSION`. Лечится `ensure_bind_file` + `up --build`.
 - Compose plugin без sudo: `~/.docker/cli-plugins/docker-compose`.
 - mihomo: `127.0.0.1:7890`; в `.env` на VPS: `OUTBOUND_HTTPS_PROXY=http://127.0.0.1:7890`.
-- Telegram + Gemini → прокси; NocoDB / SMTP / Nominatim → напрямую. Не ставить unit-wide `HTTP_PROXY` на процесс бота.
+- Telegram + Gemini + DeepSeek → прокси; NocoDB / SMTP / Nominatim → напрямую. Не ставить unit-wide `HTTP_PROXY` на процесс бота.
 
 ## Планируемое развитие
 

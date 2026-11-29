@@ -17,8 +17,9 @@ food_recognition.py — FSM-флоу распознавания еды для Nu
 2. Промпты PHOTO_PROMPT / TEXT_PROMPT.
 3. FoodFlow (FSM), FoodResult (Pydantic-схема), клиент Gemini
    (через proxy_config.make_gemini_client — точечный прокси на VPS), Router.
-4. Анализ через Gemini (_generate_with_fallback, analyze_food_photo/text,
-   analyze_food_log_edit — свободная правка записи дневника).
+4. Анализ через очередь моделей (_generate_with_fallback, analyze_food_photo/text,
+   analyze_food_log_edit). 3-я попытка — DeepSeek deepseek-flash (текст и фото),
+   дальше снова Gemini. Пустой или неразобранный JSON не обрывает очередь.
 5. Нормализация и форматирование результата.
 6. Клавиатуры confirm / label / cancel / edit-menu (+ «🏠 Главное меню»).
 7. Утилиты (save_to_console, persist_confirmed_food, prepare_image_for_gemini,
@@ -35,6 +36,7 @@ food_recognition.py — FSM-флоу распознавания еды для Nu
 from __future__ import annotations
 
 import asyncio
+import base64
 import html
 import json
 import logging
@@ -61,6 +63,7 @@ from aiogram.types import (
     ReplyKeyboardMarkup,
     ReplyKeyboardRemove,
 )
+import httpx
 from dotenv import load_dotenv
 from google import genai
 from PIL import Image, ImageOps
@@ -72,7 +75,7 @@ from error_notify import (
     report_error_auto,
     report_service_problem,
 )
-from proxy_config import make_gemini_client
+from proxy_config import get_outbound_https_proxy, make_gemini_client
 
 #region Конфиг
 load_dotenv()
@@ -99,10 +102,16 @@ WIDTH_PAD_CHAR = "⠀"
 IMAGE_MAX_SIDE_PX = 1024
 IMAGE_JPEG_QUALITY = 80
 
-# Очередь моделей для попыток (fallback при ошибке/таймауте).
+# 3-я попытка — DeepSeek (как в Fitness Bot). Ключ DEEPSEEK_API_KEY_MAIN.
+DEEPSEEK_MODEL = "deepseek-flash"
+DEEPSEEK_API_KEY_ENV = "DEEPSEEK_API_KEY_MAIN"
+DEEPSEEK_API_BASE_DEFAULT = "https://api.deepseek.com/v1"
+
+# Очередь попыток: две Gemini, затем DeepSeek, затем ещё две Gemini.
 MODELS_QUEUE = [
     "gemini-flash-latest",
     "gemini-3.5-flash",
+    DEEPSEEK_MODEL,
     "gemini-3.1-flash-lite",
     "gemini-2.5-flash",
 ]
@@ -271,63 +280,156 @@ class FoodLogEditResult(BaseModel):
     portion_g: float = Field(description="Вес порции в граммах после правки")
 #endregion
 
-#region Анализ ч/з Gemini
-# Общий вызов Gemini с JSON-схемой и fallback по MODELS_QUEUE.
+#region Анализ ч/з Gemini и DeepSeek
+# Достаёт JSON из ответа и проверяет схемой. Ограда ``` и текст вокруг объекта снимаются.
+# Пустой текст или несовпадение схемы → None, очередь идёт к следующей модели.
+# Используется в _generate_with_fallback до возврата в parse_food_*.
+def _json_text_for_schema(raw: str | None, schema: type[BaseModel]) -> str | None:
+    text = (raw or "").strip()
+    if not text:
+        return None
+    text = re.sub(r"^```(?:json)?\s*", "", text, flags=re.IGNORECASE)
+    text = re.sub(r"\s*```$", "", text).strip()
+    if text and text[0] not in "{[":
+        start = text.find("{")
+        end = text.rfind("}")
+        if start >= 0 and end > start:
+            text = text[start : end + 1]
+    try:
+        schema.model_validate(json.loads(text))
+    except Exception:
+        return None
+    return text
+
+
+# Один вызов DeepSeek chat/completions: JSON по схеме, фото — base64 JPEG.
+# Прокси только OUTBOUND_HTTPS_PROXY (как в Fitness Bot), без GEMINI_HTTPS_PROXY.
+# Используется 3-й попыткой _generate_with_fallback (модель deepseek-flash).
+def _complete_deepseek(
+    model_name: str,
+    contents: list[Any],
+    *,
+    response_schema: type[BaseModel],
+    image_path: str | None,
+) -> str:
+    key = (os.getenv(DEEPSEEK_API_KEY_ENV) or "").strip()
+    if not key:
+        raise RuntimeError(f"{DEEPSEEK_API_KEY_ENV} не задан")
+
+    text_parts = [item.strip() for item in contents if isinstance(item, str) and item.strip()]
+    schema_json = json.dumps(response_schema.model_json_schema(), ensure_ascii=False)
+    text_parts.append("Ответь только валидным JSON без пояснений. Схема:\n" + schema_json)
+    prompt = "\n\n".join(text_parts)
+
+    if image_path:
+        image_bytes = Path(image_path).read_bytes()
+        b64 = base64.b64encode(image_bytes).decode("ascii")
+        user_content: str | list[dict[str, Any]] = [
+            {"type": "text", "text": prompt},
+            {
+                "type": "image_url",
+                "image_url": {
+                    "url": f"data:image/jpeg;base64,{b64}",
+                    "detail": "high",
+                },
+            },
+        ]
+    else:
+        user_content = prompt
+
+    body: dict[str, Any] = {
+        "model": model_name,
+        "messages": [{"role": "user", "content": user_content}],
+        "response_format": {"type": "json_object"},
+    }
+    base = (os.getenv("DEEPSEEK_API_BASE") or DEEPSEEK_API_BASE_DEFAULT).strip().rstrip("/")
+    client_kwargs: dict[str, Any] = {
+        "timeout": REQUEST_TIMEOUT_MS / 1000,
+        "trust_env": False,
+    }
+    proxy = get_outbound_https_proxy()
+    if proxy:
+        client_kwargs["proxy"] = proxy
+    with httpx.Client(**client_kwargs) as http:
+        response = http.post(
+            f"{base}/chat/completions",
+            headers={"Authorization": f"Bearer {key}"},
+            json=body,
+        )
+        response.raise_for_status()
+        data = response.json()
+    choices = data.get("choices") or []
+    if not choices:
+        return ""
+    message = choices[0].get("message") or {}
+    content = message.get("content")
+    return "" if content is None else str(content)
+
+
+# Очередь моделей: Gemini, на 3-й попытке DeepSeek, затем снова Gemini.
+# Пустой ответ и битый JSON не останавливают очередь. Письмо шлёт хендлер,
+# только если все попытки вернули None. Фото для DeepSeek — локальный JPEG.
 # Используется в analyze_food_photo / analyze_food_text / analyze_food_log_edit.
 def _generate_with_fallback(
     contents: list[Any],
     *,
     response_schema: type[BaseModel] = FoodResult,
+    image_path: str | None = None,
 ) -> str | None:
-    response_text = None
-    skipped_models: set[str] = set()
     total_attempts = len(MODELS_QUEUE)
 
     for index, model_name in enumerate(MODELS_QUEUE, start=1):
-        if model_name in skipped_models:
-            logger.info(
-                "[Попытка %s/%s] Пропуск %s: уже не ответила в лимите %s с.",
-                index,
-                total_attempts,
-                model_name,
-                REQUEST_TIMEOUT_MS // 1000,
-            )
-            continue
-
+        logger.info(
+            "[Попытка %s/%s] Отправка запроса к модели: %s (таймаут %s с)...",
+            index,
+            total_attempts,
+            model_name,
+            REQUEST_TIMEOUT_MS // 1000,
+        )
         try:
-            logger.info(
-                "[Попытка %s/%s] Отправка запроса к модели: %s (таймаут %s с)...",
-                index,
-                total_attempts,
-                model_name,
-                REQUEST_TIMEOUT_MS // 1000,
-            )
-            response = client.models.generate_content(
-                model=model_name,
-                contents=contents,
-                config={
-                    "response_mime_type": "application/json",
-                    "response_schema": response_schema,
-                    "http_options": {
-                        "timeout": REQUEST_TIMEOUT_MS,
-                        "retry_options": {"attempts": 1},
+            if model_name == DEEPSEEK_MODEL:
+                raw = _complete_deepseek(
+                    model_name,
+                    contents,
+                    response_schema=response_schema,
+                    image_path=image_path,
+                )
+            else:
+                response = client.models.generate_content(
+                    model=model_name,
+                    contents=contents,
+                    config={
+                        "response_mime_type": "application/json",
+                        "response_schema": response_schema,
+                        "http_options": {
+                            "timeout": REQUEST_TIMEOUT_MS,
+                            "retry_options": {"attempts": 1},
+                        },
                     },
-                },
-            )
-            response_text = response.text
-            logger.info("Успешно получено на модели %s", model_name)
-            break
+                )
+                raw = response.text
         except Exception as e:
             # Промежуточный сбой очереди — только лог; письмо шлют
             # хендлеры, когда все попытки дали None (report_service_problem).
             logger.warning("Попытка %s не удалась. Ошибка: %s", index, e)
-            skipped_models.add(model_name)
+            continue
 
-    return response_text
+        parsed = _json_text_for_schema(raw, response_schema)
+        if parsed is None:
+            logger.warning(
+                "Попытка %s: пустой или неразобранный ответ модели %s",
+                index,
+                model_name,
+            )
+            continue
+        logger.info("Успешно получено на модели %s", model_name)
+        return parsed
+
+    return None
 
 
-# Анализ фото блюда/этикетки через Gemini Files API; опционально с текстовой подсказкой.
-# Используется в обработчиках фото и повторного запроса после waiting_hint.
+# Анализ фото блюда/этикетки: Gemini через Files API, DeepSeek — локальный JPEG.
+# Подсказка к фото необязательна. Используется в on_photo и после waiting_hint.
 def analyze_food_photo(image_path: str, hint: str | None = None) -> str | None:
     logger.info("Загрузка файла в Google Files API...")
     uploaded_file = client.files.upload(file=image_path)
@@ -339,7 +441,7 @@ def analyze_food_photo(image_path: str, hint: str | None = None) -> str | None:
     contents.append(PHOTO_PROMPT)
 
     try:
-        return _generate_with_fallback(contents)
+        return _generate_with_fallback(contents, image_path=image_path)
     finally:
         logger.info("Удаление временного файла из Google Cloud...")
         try:
