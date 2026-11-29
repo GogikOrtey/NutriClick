@@ -9,6 +9,7 @@ error_notify.py — письма разработчику и UX при сбоя�
    в чате (report_service_problem / TECH_ISSUES_USER_TEXT).
 SMTP без прокси. При сбое отправки письма — только лог, без рекурсии.
 Время в письме — Asia/Yekaterinburg (UTC+5), как в app_logging.
+Первые 5 минут после старта ОС и 04:00–04:05 +05 письма об ошибках не шлются.
 """
 
 from __future__ import annotations
@@ -23,7 +24,9 @@ import threading
 import time
 import traceback
 import urllib.error
+from datetime import datetime, timedelta, timezone
 from email.mime.text import MIMEText
+from zoneinfo import ZoneInfo
 from typing import Any
 
 from dotenv import load_dotenv
@@ -108,8 +111,45 @@ def _send_email_async(subject: str, body: str) -> None:
     threading.Thread(target=_worker, name="error-email", daemon=True).start()
 
 
+# Локальное время SkyNode (+05). Если tzdata нет — фиксированный UTC+5.
+# Используется _in_restart_quiet_window.
+def _server_now() -> datetime:
+    try:
+        return datetime.now(ZoneInfo("Asia/Yekaterinburg"))
+    except Exception:
+        return datetime.now(timezone(timedelta(hours=5)))
+
+
+# Секунды с загрузки ОС. В контейнере /proc/uptime — это uptime хоста.
+# None, если прочитать не удалось. Используется _in_restart_quiet_window.
+def _host_uptime_sec() -> float | None:
+    try:
+        with open("/proc/uptime", encoding="ascii") as fh:
+            return float(fh.read().split()[0])
+    except (OSError, ValueError, IndexError):
+        return None
+
+
+# True, пока письма об ошибках надо проглотить.
+# Первые 5 минут после старта ОС или 04:00–04:05 +05.
+# Используется _emit_error_email.
+def _in_restart_quiet_window(
+    now: datetime | None = None,
+    uptime_sec: float | None = None,
+) -> bool:
+    uptime = _host_uptime_sec() if uptime_sec is None else uptime_sec
+    if uptime is not None and uptime < 300:
+        return True
+    current = _server_now() if now is None else now
+    if current.tzinfo is None:
+        current = current.replace(tzinfo=timezone(timedelta(hours=5)))
+    else:
+        current = current.astimezone(timezone(timedelta(hours=5)))
+    return current.hour == 4 and current.minute < 5
+
+
 # Собирает текст ошибки, пишет в лог и шлёт письмо с заданным префиксом.
-# Используется report_console_error / report_service_problem.
+# В окне после перезагрузки письмо не уходит. Используется report_console_error / report_service_problem.
 def _emit_error_email(
     message: str,
     *,
@@ -128,6 +168,10 @@ def _emit_error_email(
         )
     full = "\n\n".join(parts) if parts else "(empty error)"
     logger.error("%s %s", subject_prefix, full)
+
+    if _in_restart_quiet_window():
+        logger.info("error_notify: письмо не отправлено, тишина после перезагрузки")
+        return full
 
     if not _should_email(f"{subject_prefix}\n{full}"):
         return full
