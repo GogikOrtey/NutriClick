@@ -153,7 +153,7 @@ main.py
 - `analyze_food_log_edit` + `parse_food_log_edit`: свободная текстовая правка записи дневника (status applied/unclear/irrelevant) → UPDATE в main.
 - Фото перед Files API: `prepare_image_for_gemini` (Pillow) — EXIF-ориентация, длинная сторона ≤1024px, JPEG q=80; вызывается из `download_photo_temp`.
 - Без изменений флоу Gemini/FSM распознавания; `persist_confirmed_food` → консоль + `on_food_saved` (INSERT в main); после «Учтено ✅» → `notify_after_food_ack` / `on_after_food_ack` (reminders).
-- Статус анализа (`send_analysis_status`): «✨ Анализирую…» сразу с `ReplyKeyboardRemove` (без пустого stub+delete). Edit в превью обычно ок; fallback — новое сообщение.
+- Статус анализа (`send_analysis_status`): «✨ Анализирую…» сразу с `ReplyKeyboardRemove` (без пустого stub+delete). Edit в превью и в ветке `unclear` обычно ок; если Telegram отвечает `message can't be edited` (пузырь удалили, пока ждал Gemini) — fallback новым сообщением, без письма `🟨⬛🍎`.
 - Меню «✏️ Изменить» (`editing_choice`): сверху reply «✅ Всё верно, добавить так» (`BTN_EDIT_CONFIRM` / `on_edit_confirm`) — сохранить текущий `result` без правок (если случайно зашли в edit после превью; inline ✅ уже недоступен).
 
 ## Переменные окружения

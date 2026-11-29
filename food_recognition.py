@@ -868,9 +868,19 @@ async def handle_ai_result(
             "На фото похоже на еду, но не удалось точно распознать.\n"
             "Опишите текстом, что за еда на фото — или нажмите «Отмена»"
         )
+        # Пузырь «Анализирую…» могли удалить, пока ждал Gemini: edit даёт
+        # "message can't be edited". Тогда шлём подсказку новым сообщением,
+        # как show_confirm_preview, без письма в консоль.
+        edited = False
         if status_message is not None:
-            await status_message.edit_text(ask, reply_markup=build_cancel_keyboard())
-        else:
+            try:
+                await status_message.edit_text(ask, reply_markup=build_cancel_keyboard())
+                edited = True
+            except Exception:
+                logger.warning(
+                    "Не удалось отредактировать статус unclear, шлю новым сообщением"
+                )
+        if not edited:
             await message.answer(
                 ask,
                 reply_markup=build_cancel_keyboard(),
