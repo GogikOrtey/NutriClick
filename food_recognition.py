@@ -1,5 +1,5 @@
 """
-food_recognition.py — FSM-флоу распознавания еды для NutriSnap.
+food_recognition.py - FSM-флоу распознавания еды для NutriClick.
 
 Зачем нужен файл
 ----------------
@@ -20,6 +20,7 @@ food_recognition.py — FSM-флоу распознавания еды для Nu
 4. Анализ через очередь моделей (_generate_with_fallback, analyze_food_photo/text,
    analyze_food_log_edit). После Gemini используются MiniMax через Token Harbor,
    прямой DeepSeek и DeepSeek через Token Harbor. Журнал хранит исход каждой попытки.
+   При признаках снятия основной модели Gemini с обслуживания уходит отдельное письмо.
 5. Нормализация и форматирование результата.
 6. Клавиатуры confirm / label / cancel / edit-menu (+ «🏠 Главное меню»).
 7. Утилиты (save_to_console, persist_confirmed_food, prepare_image_for_gemini,
@@ -67,7 +68,7 @@ from aiogram.types import (
 import httpx
 from dotenv import load_dotenv
 from google import genai
-from google.genai import types
+from google.genai import errors, types
 from PIL import Image, ImageOps
 from pydantic import BaseModel, Field, ValidationError
 
@@ -75,6 +76,7 @@ from error_notify import (
     TECH_ISSUES_USER_TEXT,
     report_console_error,
     report_error_auto,
+    report_gemini_model_unavailable,
     report_service_problem,
 )
 from interaction_log import archive_photo, record_event
@@ -120,8 +122,9 @@ TOKEN_HARBOR_API_KEY_ENV = "DEEPSEEK_API_KEY_TOKEN_HARBOR"
 TOKEN_HARBOR_API_BASE = "https://tokenharbor.ai/v1"
 
 # Очередь попыток: бесплатная Gemini, MiniMax, прямой DeepSeek, DeepSeek через TH.
+PRIMARY_GEMINI_MODEL = "gemini-3.1-flash-lite"
 MODELS_QUEUE = [
-    "gemini-3.1-flash-lite",
+    PRIMARY_GEMINI_MODEL,
     TOKEN_HARBOR_MINIMAX_ROUTE,
     DEEPSEEK_MODEL,
     TOKEN_HARBOR_ROUTE,
@@ -394,6 +397,26 @@ def _model_error(exc: Exception) -> str:
     return f"HTTP {code}" if isinstance(code, int) else type(exc).__name__
 
 
+# Распознаёт ответ Google о недоступности основной модели для generateContent.
+def _is_primary_gemini_unavailable(model_name: str, exc: Exception) -> bool:
+    if model_name != PRIMARY_GEMINI_MODEL or not isinstance(exc, errors.ClientError):
+        return False
+    message = (exc.message or "").casefold()
+    if not re.search(rf"(?<![\w.-]){re.escape(model_name)}(?![\w-]|\.[\w])", message):
+        return False
+    if exc.code == 410:
+        return True
+    if exc.code == 404:
+        return any(text in message for text in (
+            "not found", "not supported for generatecontent", "deprecated", "retired",
+            "shut down", "no longer available", "no longer supported",
+        ))
+    return exc.code in (400, 403) and any(text in message for text in (
+        "has been deprecated", "has been retired", "has been shut down",
+        "is no longer supported", "is no longer served",
+    ))
+
+
 # Проверяет ответ каждой модели и пишет диагностику для журнала и письма.
 def _generate_with_fallback(
     contents: list[Any],
@@ -406,6 +429,7 @@ def _generate_with_fallback(
     for index, model_name in enumerate(MODELS_QUEUE, start=1):
         started = time.monotonic()
         parsed = None
+        primary_unavailable = False
         logger.info(
             "[Попытка %s/%s] Отправка запроса к модели: %s (таймаут %s с)...",
             index,
@@ -438,6 +462,7 @@ def _generate_with_fallback(
             parsed, outcome = _json_text_for_schema(raw, response_schema)
         except Exception as exc:
             outcome = _model_error(exc)
+            primary_unavailable = _is_primary_gemini_unavailable(model_name, exc)
         elapsed = time.monotonic() - started
         actual_model = TOKEN_HARBOR_MODELS.get(model_name, model_name)
         label = f"{model_name} ({actual_model})" if actual_model != model_name else model_name
@@ -445,6 +470,8 @@ def _generate_with_fallback(
             "model": label, "result": outcome, "seconds": elapsed,
             "response": json.loads(parsed) if parsed is not None else None,
         })
+        if primary_unavailable:
+            report_gemini_model_unavailable(model_name)
         if parsed is not None:
             logger.info("Успешно получено на модели %s (%.2f с)", label, elapsed)
             return parsed
