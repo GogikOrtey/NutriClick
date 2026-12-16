@@ -18,8 +18,8 @@ food_recognition.py — FSM-флоу распознавания еды для Nu
 3. FoodFlow (FSM), FoodResult (Pydantic-схема), клиент Gemini
    (через proxy_config.make_gemini_client — точечный прокси на VPS), Router.
 4. Анализ через очередь моделей (_generate_with_fallback, analyze_food_photo/text,
-   analyze_food_log_edit). После первой Gemini используются DeepSeek через
-   Token Harbor и напрямую, затем две Gemini. Журнал хранит исход каждой попытки.
+   analyze_food_log_edit). После Gemini используются MiniMax через Token Harbor,
+   прямой DeepSeek и DeepSeek через Token Harbor. Журнал хранит исход каждой попытки.
 5. Нормализация и форматирование результата.
 6. Клавиатуры confirm / label / cancel / edit-menu (+ «🏠 Главное меню»).
 7. Утилиты (save_to_console, persist_confirmed_food, prepare_image_for_gemini,
@@ -105,22 +105,26 @@ WIDTH_PAD_CHAR = "⠀"
 IMAGE_MAX_SIDE_PX = 1024
 IMAGE_JPEG_QUALITY = 80
 
-# Два независимых маршрута DeepSeek с собственными ключами.
+# Прямой DeepSeek и модели Token Harbor с независимыми ключами провайдеров.
 DEEPSEEK_MODEL = "deepseek-flash"
 DEEPSEEK_API_KEY_ENV = "DEEPSEEK_API_KEY_MAIN"
 DEEPSEEK_API_BASE_DEFAULT = "https://api.deepseek.com/v1"
 TOKEN_HARBOR_ROUTE = "deepseek-flash-TH"
 TOKEN_HARBOR_MODEL = "deepseek-v4.1-flash-1214"
+TOKEN_HARBOR_MINIMAX_ROUTE = "minimax-flash-TH"
+TOKEN_HARBOR_MODELS = {
+    TOKEN_HARBOR_MINIMAX_ROUTE: "minimax-m3.1-flash",
+    TOKEN_HARBOR_ROUTE: TOKEN_HARBOR_MODEL,
+}
 TOKEN_HARBOR_API_KEY_ENV = "DEEPSEEK_API_KEY_TOKEN_HARBOR"
 TOKEN_HARBOR_API_BASE = "https://tokenharbor.ai/v1"
 
-# Очередь попыток: Gemini, два маршрута DeepSeek, потом ещё две Gemini.
+# Очередь попыток: бесплатная Gemini, MiniMax, прямой DeepSeek, DeepSeek через TH.
 MODELS_QUEUE = [
-    "gemini-flash-latest",
-    TOKEN_HARBOR_ROUTE,
-    DEEPSEEK_MODEL,
     "gemini-3.1-flash-lite",
-    "gemini-2.5-flash",
+    TOKEN_HARBOR_MINIMAX_ROUTE,
+    DEEPSEEK_MODEL,
+    TOKEN_HARBOR_ROUTE,
 ]
 
 CALLBACK_CONFIRM = "food:confirm"
@@ -311,16 +315,16 @@ def _json_text_for_schema(raw: str | None, schema: type[BaseModel]) -> tuple[str
     return text, "успех"
 
 
-# Вызов DeepSeek через Token Harbor или напрямую, с JPEG в теле запроса.
-def _complete_deepseek(
+# Вызывает модель через Token Harbor или прямой DeepSeek, передавая JPEG в запросе.
+def _complete_openai_compatible(
     route: str,
     contents: list[Any],
     *,
     response_schema: type[BaseModel],
     image_bytes: bytes | None,
 ) -> str:
-    if route == TOKEN_HARBOR_ROUTE:
-        key_env, model_name, base = TOKEN_HARBOR_API_KEY_ENV, TOKEN_HARBOR_MODEL, TOKEN_HARBOR_API_BASE
+    if route in TOKEN_HARBOR_MODELS:
+        key_env, model_name, base = TOKEN_HARBOR_API_KEY_ENV, TOKEN_HARBOR_MODELS[route], TOKEN_HARBOR_API_BASE
     else:
         key_env, model_name = DEEPSEEK_API_KEY_ENV, DEEPSEEK_MODEL
         base = (os.getenv("DEEPSEEK_API_BASE") or DEEPSEEK_API_BASE_DEFAULT).strip().rstrip("/")
@@ -410,8 +414,8 @@ def _generate_with_fallback(
             REQUEST_TIMEOUT_MS // 1000,
         )
         try:
-            if model_name in (DEEPSEEK_MODEL, TOKEN_HARBOR_ROUTE):
-                raw = _complete_deepseek(
+            if model_name == DEEPSEEK_MODEL or model_name in TOKEN_HARBOR_MODELS:
+                raw = _complete_openai_compatible(
                     model_name,
                     contents,
                     response_schema=response_schema,
@@ -435,7 +439,7 @@ def _generate_with_fallback(
         except Exception as exc:
             outcome = _model_error(exc)
         elapsed = time.monotonic() - started
-        actual_model = TOKEN_HARBOR_MODEL if model_name == TOKEN_HARBOR_ROUTE else model_name
+        actual_model = TOKEN_HARBOR_MODELS.get(model_name, model_name)
         label = f"{model_name} ({actual_model})" if actual_model != model_name else model_name
         record_event("model.attempt", {
             "model": label, "result": outcome, "seconds": elapsed,

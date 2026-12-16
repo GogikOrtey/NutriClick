@@ -157,9 +157,9 @@ main.py
 ### `food_recognition.py`
 
 - Клиент Gemini через `make_gemini_client` (прокси на VPS). DeepSeek — httpx, ключ `DEEPSEEK_API_KEY_MAIN`, модель `deepseek-flash`, база `https://api.deepseek.com/v1`.
-- Очередь `_generate_with_fallback`: `gemini-flash-latest` → `deepseek-flash-TH` (платная `deepseek-v4.1-flash-1214`, `https://tokenharbor.ai/v1`) → `deepseek-flash` напрямую → `gemini-3.1-flash-lite` → `gemini-2.5-flash`. Ошибки, пустые ответы и невалидный JSON ведут к следующей попытке. Письмо о полном отказе содержит результат и длительность каждой попытки и ссылку на цепочку в журнале. Схемы: FoodResult / FoodLogEditResult.
+- Очередь `_generate_with_fallback`: `gemini-3.1-flash-lite` → `minimax-flash-TH` (платная `minimax-m3.1-flash` через Token Harbor) → `deepseek-flash` напрямую → `deepseek-flash-TH` (платная `deepseek-v4.1-flash-1214` через Token Harbor). Ошибки, пустые ответы и невалидный JSON ведут к следующей попытке. Письмо о полном отказе содержит результат и длительность каждой попытки и ссылку на цепочку в журнале. Схемы: FoodResult / FoodLogEditResult.
 - `analyze_food_log_edit` + `parse_food_log_edit`: свободная текстовая правка записи дневника (status applied/unclear/irrelevant) → UPDATE в main.
-- `download_photo_temp` готовит JPEG через Pillow (EXIF-ориентация, длинная сторона ≤1024px, качество 80) и архивирует его. В Gemini он передаётся как inline-часть `generate_content`, в обоих маршрутах DeepSeek как JPEG Base64. Google Files API не используется.
+- `download_photo_temp` готовит JPEG через Pillow (EXIF-ориентация, длинная сторона ≤1024px, качество 80) и архивирует его. В Gemini он передаётся как inline-часть `generate_content`, в маршрутах Token Harbor и DeepSeek как JPEG Base64. Google Files API не используется.
 - Без изменений флоу Gemini/FSM распознавания; `persist_confirmed_food` → консоль + `on_food_saved` (INSERT в main); после «Учтено ✅» → `notify_after_food_ack` / `on_after_food_ack` (reminders).
 - Статус анализа (`send_analysis_status`): «✨ Анализирую…» сразу с `ReplyKeyboardRemove` (без пустого stub+delete). Edit в превью и в ветке `unclear` обычно ок; если Telegram отвечает `message can't be edited` (пузырь удалили, пока ждал Gemini) — fallback новым сообщением, без письма `🟨⬛🍎`.
 - Меню «✏️ Изменить» (`editing_choice`): сверху reply «✅ Всё верно, добавить так» (`BTN_EDIT_CONFIRM` / `on_edit_confirm`) — сохранить текущий `result` без правок (если случайно зашли в edit после превью; inline ✅ уже недоступен).
@@ -170,7 +170,7 @@ main.py
 |---|---|
 | `GEMINI_API_KEY` | Ключ Google AI Studio / Gemini |
 | `DEEPSEEK_API_KEY_MAIN` | Ключ DeepSeek, 3-я попытка распознавания еды (`deepseek-flash`). Опц. `DEEPSEEK_API_BASE` |
-| `DEEPSEEK_API_KEY_TOKEN_HARBOR` | Ключ Token Harbor, 2-я попытка распознавания еды (платная `deepseek-v4.1-flash-1214`) |
+| `DEEPSEEK_API_KEY_TOKEN_HARBOR` | Ключ Token Harbor для 2-й (`minimax-m3.1-flash`) и 4-й (`deepseek-v4.1-flash-1214`) попыток |
 | `TELEGRAM_BOT_API_KEY` | Токен бота @nutrisnap_ultra_bot (BotFather) |
 | `OUTBOUND_HTTPS_PROXY` | Общий локальный прокси для TG, Gemini и DeepSeek (VPS: `http://127.0.0.1:7890`) |
 | `TELEGRAM_PROXY` | Опц. алиас прокси только для aiogram |
