@@ -12,6 +12,7 @@ Telegram-бот для учёта калорий по фото/тексту (Nut
 NutriClick/
 ├── main.py                # Точка входа: /start, меню, обёртки БД, роутеры 
 ├── app_logging.py         # Логи: консоль + logs/bot.log (ротация)
+├── interaction_log.py     # Закрытый журнал Telegram, попыток моделей и JPEG на 3 месяца
 ├── error_notify.py        # Ошибки → лог + SMTP-письмо 🟨⬛🍎 на FEEDBACK_TO_EMAIL
 ├── proxy_config.py        # Точечный HTTPS-прокси для Telegram, Gemini и DeepSeek (VPS)
 ├── db_nocodb.py           # Клиент NocoDB Data API v3 (users / food_logs / reminders)
@@ -88,7 +89,7 @@ main.py
 - Defer после пропуска: `defer_reminder_to_next_meal` пишет в `.reminder_pending_meal.json` (`reminder_id → user_id/time_start/min_calories/missed_on`), `is_triggered_today` не сбрасывает. `trigger_reminders_for_food` шлёт уведомление на ближайшую еду вне окна (по `min_calories`). Если до `time_start` следующего логического дня еды не было — silent expire (ничего в чат), окно снова активное.
 - Food logs retention (`food_logs_cleanup_loop`, раз в сутки / 86400 с, старт sleep 55 с): `delete_food_logs_older_than(FOOD_LOG_RETENTION_DAYS=100)` — удаляет записи с `logged_date` &lt; today_UTC−100; в лог пишет число удалённых.
 - Профиль: «🔄 Обновить данные пользователя» → `start_initial_survey`. Смена goal → пересчёт ккал через `resolve_recommended_calories` (Mifflin–St Jeor + Gemini fallback).
-- Версия бота: константа `BOT_VERSION` (`v1.0.7`) в `main.py`; Настройки → «🔩 Для разработчика» → сообщение «Версия бота: …». Письма об ошибках (`error_notify.py`) не уходят в 04:00–04:05 +05 и первые 5 минут после старта ОС.
+- Версия бота: константа `BOT_VERSION` (`v1.0.8`) в `main.py`; Настройки → «🔩 Для разработчика» → сообщение «Версия бота: …». Письма об ошибках (`error_notify.py`) не уходят в 04:00–04:05 +05 и первые 5 минут после старта ОС.
 - ReplyKeyboard / Inline / логическая дата / FAQ / SMTP feedback — без изменений UX.
 - Тарифы (`💎 Тарифы` под дневником): `show_tariffs` / `show_tariff_pay` / `kb_tariffs` / `kb_tariff_pay`; бесплатный (текст «уже активирован») / премиум → оплата 99 ₽ на 30 дней + HTML-ссылки оферта/политика (плейсхолдеры telegra.ph); «Оплатить» — заглушка + возврат в тарифы (`report_console_error` при сбое); `💬 Поддержка` → `MenuFlow.support_wait` → SMTP (`kind=support`, в письме `https://t.me/user?id=…`). 🎈 ЮKassa, картинка достоинств, реальные юрдоки, премиум в NocoDB, лимит 10 распознаваний/сутки в `food_recognition.py` — ещё нет.
 - `main()`: `setup_logging` + `install_error_email_hooks` + `attach_asyncio_error_handler` + `usage_reminder_loop` + `reminders_maintenance_loop` + `food_logs_cleanup_loop` перед polling.
@@ -111,6 +112,12 @@ main.py
 - Антиспам: одинаковый текст не чаще раза в 5 мин; сбой SMTP → только лог (без рекурсии).
 - Хуки: `sys.excepthook`, `threading.excepthook`, asyncio exception handler.
 - Используется из main / food_recognition / initial_survey.
+
+### `interaction_log.py`
+
+- В `logs/interactions/events.sqlite3` хранятся входящие обновления Telegram, исходящие действия бота, диагностика модели и уменьшенные JPEG. Фото архивируется и для сообщений вне распознавания. Очистка при старте и раз в час удаляет данные старше трёх календарных месяцев. Служебный `logs/bot.log` по-прежнему ротируется по размеру.
+- Просмотр без публичного маршрута: на VPS слушает только `127.0.0.1:8765` (Compose VPS использует сеть хоста). Команда `ssh -N -L 8765:127.0.0.1:8765 gogortey@139.100.204.113` открывает туннель. Затем открыть ссылку из письма или `http://127.0.0.1:8765/`. Логин `nutriclick`, пароль генерируется при первом запуске и хранится в `logs/interactions/viewer-password` на VPS. Не публиковать журнал или пароль.
+- Для начала работы Token Harbor на VPS ключ должен быть задан в серверном `.env`. Локальный `.env` не попадает в Git и Docker-образ.
 
 ### `db_nocodb.py`
 
@@ -150,9 +157,9 @@ main.py
 ### `food_recognition.py`
 
 - Клиент Gemini через `make_gemini_client` (прокси на VPS). DeepSeek — httpx, ключ `DEEPSEEK_API_KEY_MAIN`, модель `deepseek-flash`, база `https://api.deepseek.com/v1`.
-- Очередь `_generate_with_fallback`: `gemini-flash-latest` → `gemini-3.5-flash` → `deepseek-flash` → `gemini-3.1-flash-lite` → `gemini-2.5-flash`. Пустой ответ и JSON не по схеме не обрывают очередь (warning в лог). Письмо — когда все попытки дали None и хендлер зовёт `report_service_problem`. Схема: FoodResult / FoodLogEditResult. Фото для DeepSeek — локальный JPEG base64, не Files API.
+- Очередь `_generate_with_fallback`: `gemini-flash-latest` → `deepseek-flash-TH` (платная `deepseek-v4.1-flash-1214`, `https://tokenharbor.ai/v1`) → `deepseek-flash` напрямую → `gemini-3.1-flash-lite` → `gemini-2.5-flash`. Ошибки, пустые ответы и невалидный JSON ведут к следующей попытке. Письмо о полном отказе содержит результат и длительность каждой попытки и ссылку на цепочку в журнале. Схемы: FoodResult / FoodLogEditResult.
 - `analyze_food_log_edit` + `parse_food_log_edit`: свободная текстовая правка записи дневника (status applied/unclear/irrelevant) → UPDATE в main.
-- Фото перед Files API: `prepare_image_for_gemini` (Pillow) — EXIF-ориентация, длинная сторона ≤1024px, JPEG q=80; вызывается из `download_photo_temp`.
+- `download_photo_temp` готовит JPEG через Pillow (EXIF-ориентация, длинная сторона ≤1024px, качество 80) и архивирует его. В Gemini он передаётся как inline-часть `generate_content`, в обоих маршрутах DeepSeek как JPEG Base64. Google Files API не используется.
 - Без изменений флоу Gemini/FSM распознавания; `persist_confirmed_food` → консоль + `on_food_saved` (INSERT в main); после «Учтено ✅» → `notify_after_food_ack` / `on_after_food_ack` (reminders).
 - Статус анализа (`send_analysis_status`): «✨ Анализирую…» сразу с `ReplyKeyboardRemove` (без пустого stub+delete). Edit в превью и в ветке `unclear` обычно ок; если Telegram отвечает `message can't be edited` (пузырь удалили, пока ждал Gemini) — fallback новым сообщением, без письма `🟨⬛🍎`.
 - Меню «✏️ Изменить» (`editing_choice`): сверху reply «✅ Всё верно, добавить так» (`BTN_EDIT_CONFIRM` / `on_edit_confirm`) — сохранить текущий `result` без правок (если случайно зашли в edit после превью; inline ✅ уже недоступен).
@@ -163,6 +170,7 @@ main.py
 |---|---|
 | `GEMINI_API_KEY` | Ключ Google AI Studio / Gemini |
 | `DEEPSEEK_API_KEY_MAIN` | Ключ DeepSeek, 3-я попытка распознавания еды (`deepseek-flash`). Опц. `DEEPSEEK_API_BASE` |
+| `DEEPSEEK_API_KEY_TOKEN_HARBOR` | Ключ Token Harbor, 2-я попытка распознавания еды (платная `deepseek-v4.1-flash-1214`) |
 | `TELEGRAM_BOT_API_KEY` | Токен бота @nutrisnap_ultra_bot (BotFather) |
 | `OUTBOUND_HTTPS_PROXY` | Общий локальный прокси для TG, Gemini и DeepSeek (VPS: `http://127.0.0.1:7890`) |
 | `TELEGRAM_PROXY` | Опц. алиас прокси только для aiogram |

@@ -32,6 +32,7 @@ from typing import Any
 from dotenv import load_dotenv
 
 from app_logging import format_log_timestamp
+from interaction_log import error_reference
 
 load_dotenv()
 
@@ -168,6 +169,11 @@ def _emit_error_email(
         )
     full = "\n\n".join(parts) if parts else "(empty error)"
     logger.error("%s %s", subject_prefix, full)
+    link, diagnosis = None, ""
+    try:
+        link, diagnosis = error_reference(message)
+    except Exception as journal_exc:
+        logger.error("Не удалось получить ссылку на журнал (%s)", type(journal_exc).__name__)
 
     if _in_restart_quiet_window():
         logger.info("error_notify: письмо не отправлено, тишина после перезагрузки")
@@ -179,6 +185,10 @@ def _emit_error_email(
     ts = format_log_timestamp()
     subject = f"{subject_prefix} [NutriClick] {subject_label}"
     body = f"Время: {ts}\n\n{full}\n"
+    if diagnosis:
+        body += f"\n{diagnosis}\n"
+    if link:
+        body += f"\nЗапись в журнале (через SSH-туннель): {link}\n"
     _send_email_async(subject, body)
     return full
 
