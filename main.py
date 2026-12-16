@@ -9,7 +9,7 @@ main.py — точка входа Telegram-бота NutriSnap (@nutrisnap_ultra_
 Первичный опрос — в initial_survey.py; /start смотрит NocoDB users.
 Обратная связь (баг / идея / поддержка оплаты) — SMTP-письмо на FEEDBACK_TO_EMAIL.
 Консольные ошибки → error_notify (письмо с префиксом 🟨⬛🍎).
-Логирование → app_logging (консоль + logs/bot.log с ротацией).
+Логирование → app_logging (консоль и ротация) и interaction_log (Telegram и фото).
 FAQ в настройках — обзор возможностей и ответы по темам (распознавание, дневник, …).
 Тарифы: UI выбора + заглушка оплаты; 🎈 ЮKassa / премиум в БД / лимит 10/сутки — позже.
 
@@ -82,6 +82,7 @@ from aiogram.types import (
     Message,
     ReplyKeyboardMarkup,
     TelegramObject,
+    Update,
 )
 from dotenv import load_dotenv
 
@@ -100,6 +101,7 @@ from error_notify import (
 )
 from food_recognition import (
     analyze_food_log_edit,
+    download_photo_temp,
     ensure_min_message_width,
     parse_food_log_edit,
     setup_food_recognition,
@@ -108,6 +110,14 @@ from initial_survey import (
     resolve_recommended_calories,
     setup_initial_survey,
     start_initial_survey,
+)
+from interaction_log import (
+    IncomingJournal,
+    interaction_scope,
+    journal_cleanup_loop,
+    outgoing_journal,
+    start_journal,
+    update_trace,
 )
 from proxy_config import get_telegram_proxy
 
@@ -141,7 +151,7 @@ STALE_RECOVERY_TEXT = (
 )
 
 # Версия бота (кнопка «🔩 Для разработчика» в настройках).
-BOT_VERSION = "v1.0.7"
+BOT_VERSION = "v1.0.8"
 
 # Кнопка возврата в корень — есть в основных разделах.
 BTN_MAIN_MENU = "🏠 Главное меню"
@@ -2976,6 +2986,7 @@ class DropStaleMessagesMiddleware(BaseMiddleware):
 
 
 dp.message.outer_middleware(DropStaleMessagesMiddleware())
+dp.update.outer_middleware(IncomingJournal(download_photo_temp))
 # Колбэк после подтверждения еды: INSERT food_logs (до «Учтено ✅»).
 # Reminders — в _on_after_food_ack, чтобы шли после ack в чате.
 # Передаётся в food_recognition.setup_food_recognition(on_food_saved=...).
@@ -3259,17 +3270,18 @@ async def on_user_not_registered(event: ErrorEvent, state: FSMContext) -> bool:
 # Необработанные ошибки update: внешние сервисы → чат + 🟧🍎; иначе 🟨⬛🍎.
 # UserNotRegisteredError обрабатывается отдельным хендлером выше.
 @dp.error()
-async def on_unhandled_update_error(event: ErrorEvent) -> bool:
+async def on_unhandled_update_error(event: ErrorEvent, bot: Bot) -> bool:
     exc = event.exception
     if isinstance(exc, UserNotRegisteredError):
         return False
     base_exc = exc if isinstance(exc, BaseException) else None
     ctx = f"Unhandled update error: {type(exc).__name__}: {exc}"
-    if is_external_service_error(base_exc):
-        report_service_problem(ctx, exc=base_exc)
-        await notify_user_tech_issues_from_event(event)
-    else:
-        report_console_error(ctx, exc=base_exc)
+    with interaction_scope(update_trace(bot.id, event.update)):
+        if is_external_service_error(base_exc):
+            report_service_problem(ctx, exc=base_exc)
+            await notify_user_tech_issues_from_event(event)
+        else:
+            report_console_error(ctx, exc=base_exc)
     return True
 
 
@@ -3724,7 +3736,7 @@ async def on_edit_dish_pick(message: Message, state: FSMContext) -> None:
     )
 
 
-# Свободный текст правки → Gemini → UPDATE food_logs → дневник.
+# Свободный текст правки → очередь моделей → UPDATE food_logs → дневник.
 @menu_router.message(MenuFlow.diary_edit_wait, F.text, ~F.text.in_(MENU_BUTTON_TEXTS))
 async def on_edit_dish_text(message: Message, state: FSMContext) -> None:
     user_text = (message.text or "").strip()
@@ -3748,7 +3760,7 @@ async def on_edit_dish_text(message: Message, state: FSMContext) -> None:
         edited = parse_food_log_edit(raw)
         if edited is None:
             report_service_problem(
-                "Gemini: пустой/неразобранный ответ при правке food_log"
+                "Не удалось получить подходящий ответ при правке блюда в дневнике"
             )
             try:
                 await status_msg.edit_text(TECH_ISSUES_USER_TEXT)
@@ -5181,6 +5193,8 @@ async def main() -> None:
         logger.info("Telegram напрямую (прокси не задан)")
 
     bot = Bot(token=BOT_TOKEN, session=session) if session else Bot(token=BOT_TOKEN)
+    bot.session.middleware(outgoing_journal)
+    journal = await start_journal(BOT_VERSION)
     logger.info("Бот @nutrisnap_ultra_bot запущен. Нажми Ctrl+C для остановки")
     usage_task = asyncio.create_task(
         usage_reminder_loop(bot), name="usage-reminder-loop"
@@ -5191,17 +5205,25 @@ async def main() -> None:
     cleanup_task = asyncio.create_task(
         food_logs_cleanup_loop(), name="food-logs-cleanup-loop"
     )
+    journal_task = asyncio.create_task(
+        journal_cleanup_loop(), name="interaction-log-cleanup"
+    )
+    tasks = (usage_task, reminders_task, cleanup_task, journal_task)
     try:
-        await dp.start_polling(bot)
+        await dp.start_polling(
+            bot, allowed_updates=[name for name in Update.model_fields if name != "update_id"]
+        )
     finally:
-        usage_task.cancel()
-        reminders_task.cancel()
-        cleanup_task.cancel()
-        for task in (usage_task, reminders_task, cleanup_task):
-            try:
-                await task
-            except asyncio.CancelledError:
-                pass
+        for task in tasks:
+            task.cancel()
+        try:
+            for task in tasks:
+                try:
+                    await task
+                except asyncio.CancelledError:
+                    pass
+        finally:
+            await journal.cleanup()
 
 
 # Запуск: python main.py

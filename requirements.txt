@@ -1,5 +1,6 @@
 # NutriSnap Twin Bot — зависимости (Python 3.10+)
 aiogram>=3.4
+aiohttp>=3.9
 aiohttp-socks>=0.8
 python-dotenv>=1.0
 google-genai>=1.0
