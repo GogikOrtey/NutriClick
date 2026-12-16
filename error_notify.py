@@ -7,6 +7,8 @@ error_notify.py — письма разработчику и UX при сбоя�
    (report_console_error + глобальные хуки).
 2) Сбои БД / Gemini / сети → то же + префикс 🟧🍎 и текст пользователю
    в чате (report_service_problem / TECH_ISSUES_USER_TEXT).
+3) Возможное отключение основной модели Gemini - отдельное письмо со ссылкой
+   на журнал и ограничением повтора до одного раза за 24 часа.
 SMTP без прокси. При сбое отправки письма — только лог, без рекурсии.
 Время в письме — Asia/Yekaterinburg (UTC+5), как в app_logging.
 Первые 5 минут после старта ОС и 04:00–04:05 +05 письма об ошибках не шлются.
@@ -54,10 +56,11 @@ SMTP_PORT = int(os.getenv("SMTP_PORT", "465"))
 SMTP_USER = os.getenv("SMTP_USER", "gog.ortey@yandex.ru")
 SMTP_PASSWORD = os.getenv("SMTP_PASSWORD", "")
 
-# Одинаковый текст ошибки — не чаще раза за TTL (антиспам при ретраях).
+# Одинаковый текст ошибки отправляется не чаще раза за заданный интервал.
 _DEDUP_TTL_SEC = 300
+_GEMINI_MODEL_ALERT_TTL_SEC = 24 * 60 * 60
 _dedup_lock = threading.Lock()
-_dedup_sent: dict[str, float] = {}
+_dedup_until: dict[str, float] = {}
 _mail_lock = threading.Lock()
 
 
@@ -67,19 +70,18 @@ def _fingerprint(text: str) -> str:
     return hashlib.sha256(text.encode("utf-8", errors="replace")).hexdigest()[:32]
 
 
-# True, если это сообщение ещё не слали за последние _DEDUP_TTL_SEC.
+# Резервирует отправку сообщения на указанный период, исключая дубли из других потоков.
 # Используется _emit_error_email.
-def _should_email(text: str) -> bool:
+def _should_email(text: str, ttl_sec: int) -> bool:
     key = _fingerprint(text)
     now = time.monotonic()
     with _dedup_lock:
-        expired = [k for k, ts in _dedup_sent.items() if now - ts > _DEDUP_TTL_SEC]
+        expired = [k for k, until in _dedup_until.items() if until <= now]
         for k in expired:
-            del _dedup_sent[k]
-        last = _dedup_sent.get(key)
-        if last is not None and now - last < _DEDUP_TTL_SEC:
+            del _dedup_until[k]
+        if key in _dedup_until:
             return False
-        _dedup_sent[key] = now
+        _dedup_until[key] = now + ttl_sec
         return True
 
 
@@ -157,6 +159,7 @@ def _emit_error_email(
     exc: BaseException | None,
     subject_prefix: str,
     subject_label: str,
+    dedup_ttl_sec: int = _DEDUP_TTL_SEC,
 ) -> str:
     parts: list[str] = []
     if message and message.strip():
@@ -179,7 +182,7 @@ def _emit_error_email(
         logger.info("error_notify: письмо не отправлено, тишина после перезагрузки")
         return full
 
-    if not _should_email(f"{subject_prefix}\n{full}"):
+    if not _should_email(f"{subject_label}\n{full}", dedup_ttl_sec):
         return full
 
     ts = format_log_timestamp()
@@ -300,6 +303,20 @@ def report_service_problem(
         exc=exc,
         subject_prefix=EMAIL_PREFIX_SERVICE,
         subject_label="проблема с внешним сервисом",
+    )
+
+
+# Шлёт отдельное письмо о возможном отключении Gemini, даже если резервная модель ответит.
+def report_gemini_model_unavailable(model_name: str) -> None:
+    _emit_error_email(
+        f"Gemini API сообщает, что {model_name} недоступна для generateContent. "
+        "Возможно, Google прекратил обслуживание модели. "
+        "Проверьте статус и при необходимости замените модель в очереди NutriClick.\n"
+        "График отключений Google: https://ai.google.dev/gemini-api/docs/deprecations",
+        exc=None,
+        subject_prefix=EMAIL_PREFIX_SERVICE,
+        subject_label=f"Gemini {model_name} недоступна",
+        dedup_ttl_sec=_GEMINI_MODEL_ALERT_TTL_SEC,
     )
 
 
