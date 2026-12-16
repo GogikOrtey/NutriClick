@@ -31,7 +31,7 @@ from aiogram.types import BufferedInputFile, Message, Update
 
 logger = logging.getLogger(__name__)
 LOG_DIR = Path(__file__).resolve().parent / "logs" / "interactions"
-VIEW_PORT = 8765
+VIEW_PORT = 18765
 TRACE_PATTERN = re.compile(r"[a-z0-9-]{1,80}")
 VIEW_AUTH = web.AppKey("journal_auth", bytes)
 IMAGE_SUFFIXES = {".jpg", ".jpeg", ".png", ".webp", ".gif", ".bmp", ".tif", ".tiff"}
@@ -45,6 +45,7 @@ class Interaction:
 
 _interaction: ContextVar[Interaction | None] = ContextVar("interaction", default=None)
 _bot_version: str | None = None
+_viewer_available = False
 
 
 # Создаёт общий идентификатор для обработчика update и его исходящих запросов.
@@ -214,11 +215,12 @@ def error_reference(message: str) -> tuple[str | None, str]:
             (trace,),
         ).fetchall()
     attempts = [json.loads(row[0]) for row in rows]
-    lines = [f"Версия бота: {_bot_version}"]
+    lines = [f"Версия бота: {_bot_version}", f"Цепочка журнала: {trace}"]
     lines.extend(
         f"{item['model']}: {item['result']} ({item['seconds']:.2f} с)" for item in attempts
     )
-    return f"http://127.0.0.1:{VIEW_PORT}/interaction/{trace}#event-{entry}", "\n".join(lines)
+    link = f"http://127.0.0.1:{VIEW_PORT}/interaction/{trace}#event-{entry}" if _viewer_available else None
+    return link, "\n".join(lines)
 
 
 # Проверяет пароль просмотра. Сервер слушает только loopback и доступен через SSH.
@@ -342,7 +344,7 @@ def _initialize() -> bytes:
 
 # Запускает локальный просмотрщик из main и возвращает ресурс для остановки.
 async def start_journal(version: str) -> web.AppRunner:
-    global _bot_version
+    global _bot_version, _viewer_available
     auth = await asyncio.to_thread(_initialize)
     app = web.Application(middlewares=[_require_password])
     app[VIEW_AUTH] = auth
@@ -355,9 +357,11 @@ async def start_journal(version: str) -> web.AppRunner:
     await runner.setup()
     try:
         await web.TCPSite(runner, "127.0.0.1", VIEW_PORT).start()
-    except OSError:
-        await runner.cleanup()
-        raise
+    except OSError as exc:
+        _viewer_available = False
+        logger.error("Просмотр журнала недоступен на 127.0.0.1:%s (%s). Запись в SQLite продолжается", VIEW_PORT, exc)
+    else:
+        _viewer_available = True
     _bot_version = version
     return runner
 
