@@ -11,6 +11,7 @@ main.py — точка входа Telegram-бота NutriSnap (@nutrisnap_ultra_
 Консольные ошибки → error_notify (письмо с префиксом 🟨⬛🍎).
 Логирование → app_logging (консоль и ротация) и interaction_log (Telegram и фото).
 FAQ в настройках — обзор возможностей и ответы по темам (распознавание, дневник, …).
+Общий переключатель уведомлений в настройках хранится через notification_settings.
 Тарифы: UI выбора + заглушка оплаты; 🎈 ЮKassa / премиум в БД / лимит 10/сутки — позже.
 
 Как устроен файл
@@ -119,6 +120,7 @@ from interaction_log import (
     start_journal,
     update_trace,
 )
+from notification_settings import notifications_enabled, set_notifications_enabled
 from proxy_config import get_telegram_proxy
 
 #region Конфиг и тексты кнопок
@@ -151,7 +153,7 @@ STALE_RECOVERY_TEXT = (
 )
 
 # Версия бота (кнопка «🔩 Для разработчика» в настройках).
-BOT_VERSION = "v1.0.9"
+BOT_VERSION = "v1.0.10"
 
 # Кнопка возврата в корень — есть в основных разделах.
 BTN_MAIN_MENU = "🏠 Главное меню"
@@ -194,6 +196,8 @@ BTN_MONTH_60_90 = "3️⃣ От 60 до 90 дней назад"
 
 BTN_SET_DAY_HOUR = "🕓 Время смены суток"
 BTN_SET_REMINDERS = "🔔 Напоминания и Витамины"
+BTN_NOTIFICATIONS_ON = "🔔 Все уведомления: Вкл"
+BTN_NOTIFICATIONS_OFF = "🔕 Все уведомления: Выкл"
 BTN_SET_EXPORT = "📤 Сделать выгрузку журнала"
 BTN_SET_HELP = "❓ Инструкции к боту в вопросах и ответах"
 BTN_HELP_OVERVIEW = "📋 Обзор возможностей"
@@ -528,6 +532,8 @@ MENU_BUTTON_TEXTS: frozenset[str] = frozenset(
         BTN_MONTH_60_90,
         BTN_SET_DAY_HOUR,
         BTN_SET_REMINDERS,
+        BTN_NOTIFICATIONS_ON,
+        BTN_NOTIFICATIONS_OFF,
         BTN_SET_EXPORT,
         BTN_SET_HELP,
         BTN_HELP_OVERVIEW,
@@ -1457,6 +1463,8 @@ def trigger_reminders_for_food(
     user_id: int, calories: int
 ) -> list[dict[str, Any]]:
     touch_user_activity(user_id)
+    if not notifications_enabled(user_id):
+        return []
     rows = get_reminders(user_id)
     user = get_user(user_id)
     rows = _reset_reminder_triggers_if_new_day(user_id, rows, user=user)
@@ -1514,6 +1522,8 @@ def _check_missed_reminders_for_rows(
     profile = user if user is not None else get_user(user_id)
     rows = _reset_reminder_triggers_if_new_day(user_id, rows, user=profile)
     _expire_pending_meal_reminders(user_id, user=profile)
+    if not notifications_enabled(user_id):
+        return []
     now_hm = datetime.now(ZoneInfo(profile["timezone"])).strftime("%H:%M")
     missed: list[dict[str, Any]] = []
     mark_ids: list[int] = []
@@ -2005,14 +2015,18 @@ def kb_nav_only() -> ReplyKeyboardMarkup:
     )
 
 
-# Reply-клавиатура раздела «Настройки».
-# Используется show_settings.
-def kb_settings() -> ReplyKeyboardMarkup:
+# Reply-клавиатура настроек с текущим статусом общих уведомлений.
+# Используется на экране настроек и в сообщениях с возвратом в него.
+def kb_settings(user_id: int) -> ReplyKeyboardMarkup:
+    notification_button = (
+        BTN_NOTIFICATIONS_ON if notifications_enabled(user_id) else BTN_NOTIFICATIONS_OFF
+    )
     return ReplyKeyboardMarkup(
         keyboard=[
             [KeyboardButton(text=BTN_SET_PROFILE)],
             [KeyboardButton(text=BTN_SET_DAY_HOUR)],
             [KeyboardButton(text=BTN_SET_REMINDERS)],
+            [KeyboardButton(text=notification_button)],
             [KeyboardButton(text=BTN_SET_EXPORT)],
             [KeyboardButton(text=BTN_SET_HELP)],
             [KeyboardButton(text=BTN_SET_FEEDBACK)],
@@ -2649,7 +2663,7 @@ async def show_settings(message: Message, state: FSMContext) -> None:
         f"Норма: {user['daily_calories']} ккал/сутки\n"
         f"Напоминания: {rem_count}"
     )
-    await replace_ui(message, state, text, reply_markup=kb_settings())
+    await replace_ui(message, state, text, reply_markup=kb_settings(user_id))
 
 
 # Подменю обратной связи: ошибка или предложение.
@@ -2841,6 +2855,8 @@ async def notify_reminders_after_food(
 ) -> None:
     triggered = await run_db(trigger_reminders_for_food, user_id, calories)
     for row in triggered:
+        if not notifications_enabled(user_id):
+            return
         await bot.send_message(
             chat_id,
             ensure_min_message_width(
@@ -2948,6 +2964,8 @@ def _is_stale_message(message: Message) -> bool:
 async def _maybe_notify_stale_recovery(message: Message) -> None:
     chat = message.chat
     if chat is None:
+        return
+    if message.from_user and not notifications_enabled(message.from_user.id):
         return
     chat_id = chat.id
     now = time.monotonic()
@@ -3314,6 +3332,23 @@ async def on_recognize(message: Message, state: FSMContext) -> None:
 @menu_router.message(F.text == BTN_SETTINGS)
 async def on_settings(message: Message, state: FSMContext) -> None:
     await show_settings(message, state)
+
+
+# Меняет общий статус по кнопке и сразу обновляет клавиатуру настроек.
+@menu_router.message(
+    StateFilter(None), F.text.in_({BTN_NOTIFICATIONS_ON, BTN_NOTIFICATIONS_OFF})
+)
+async def on_notifications_toggle(message: Message, state: FSMContext) -> None:
+    if message.from_user is None:
+        return
+    user_id = message.from_user.id
+    enabled = message.text == BTN_NOTIFICATIONS_OFF
+    await asyncio.to_thread(set_notifications_enabled, user_id, enabled)
+    confirmation = (
+        "🔔 Все уведомления включены" if enabled else "🔕 Все уведомления выключены"
+    )
+    await state.update_data(menu_screen="settings", export_return="settings")
+    await replace_ui(message, state, confirmation, reply_markup=kb_settings(user_id))
 
 
 #region Хендлеры: тарифы
@@ -4140,7 +4175,7 @@ async def on_set_day_hour_value(message: Message, state: FSMContext) -> None:
         message,
         state,
         f"✅ Смена суток установлена на {int(text):02d}:00",
-        reply_markup=kb_settings(),
+        reply_markup=kb_settings(user_id),
     )
 
 
@@ -4265,7 +4300,7 @@ async def on_feedback_text(message: Message, state: FSMContext) -> None:
         message,
         state,
         "✅ Спасибо! Сообщение отправлено разработчику",
-        reply_markup=kb_settings(),
+        reply_markup=kb_settings(user_id),
     )
 
 
@@ -4300,7 +4335,7 @@ async def on_feedback_photo(message: Message, state: FSMContext) -> None:
         message,
         state,
         "✅ Спасибо! Сообщение отправлено разработчику",
-        reply_markup=kb_settings(),
+        reply_markup=kb_settings(user_id),
     )
 
 
@@ -4921,13 +4956,17 @@ async def _skip_unreachable_background_send(
 
 
 # send_message с ретраями на TelegramNetworkError (SOCKS/TLS сброс на VPS).
-# TelegramForbiddenError не ретраится — это не сеть.
+# Проверяет общий переключатель перед каждой попыткой, возвращает None при отключении.
 # Используется usage_reminder_loop и reminders_maintenance_loop.
-async def bot_send_message_retry(bot: Bot, *args: Any, **kwargs: Any) -> Message:
+async def bot_send_message_retry(
+    bot: Bot, user_id: int, text: str, **kwargs: Any
+) -> Message | None:
     last_exc: BaseException | None = None
     for attempt in range(TG_SEND_RETRY_ATTEMPTS):
+        if not notifications_enabled(user_id):
+            return None
         try:
-            return await bot.send_message(*args, **kwargs)
+            return await bot.send_message(user_id, text, **kwargs)
         except TelegramNetworkError as e:
             last_exc = e
             if attempt >= TG_SEND_RETRY_ATTEMPTS - 1:
@@ -4961,7 +5000,8 @@ def _collect_usage_reminder_targets() -> list[tuple[int, str]]:
         return []
     for user in users:
         try:
-            if usage_reminder_frozen(user):
+            user_id = int(user["id"])
+            if not notifications_enabled(user_id) or usage_reminder_frozen(user):
                 continue
             tz_name = str(user.get("timezone") or "Europe/Moscow")
             tz = ZoneInfo(tz_name)
@@ -4973,7 +5013,7 @@ def _collect_usage_reminder_targets() -> list[tuple[int, str]]:
                 continue
             if str(user.get("last_food_logged_on") or "") == today:
                 continue
-            targets.append((int(user["id"]), today))
+            targets.append((user_id, today))
         except Exception as e:
             report_console_error(
                 f"usage reminder target check user_id={user.get('id')}: {e}",
@@ -4993,13 +5033,14 @@ async def usage_reminder_loop(bot: Bot) -> None:
             targets = await asyncio.to_thread(_collect_usage_reminder_targets)
             for user_id, today in targets:
                 try:
-                    await bot_send_message_retry(
+                    sent = await bot_send_message_retry(
                         bot,
                         user_id,
                         get_usage_reminder_notify_text(),
                         parse_mode="HTML",
                     )
-                    await run_db(mark_usage_reminder_sent, user_id, today)
+                    if sent is not None:
+                        await run_db(mark_usage_reminder_sent, user_id, today)
                 except Exception as e:
                     if telegram_user_unreachable(e):
                         await _skip_unreachable_background_send(

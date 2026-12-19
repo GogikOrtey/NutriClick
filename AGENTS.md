@@ -13,6 +13,7 @@ NutriClick/
 ├── main.py                # Точка входа: /start, меню, обёртки БД, роутеры 
 ├── app_logging.py         # Логи: консоль + logs/bot.log (ротация)
 ├── interaction_log.py     # Закрытый журнал Telegram, попыток моделей и JPEG на 3 месяца
+├── notification_settings.py  # Общий переключатель уведомлений для каждого пользователя
 ├── error_notify.py        # Ошибки → лог + SMTP-письмо 🟨⬛🍎 на FEEDBACK_TO_EMAIL
 ├── proxy_config.py        # Точечный HTTPS-прокси для Telegram, Gemini и DeepSeek (VPS)
 ├── db_nocodb.py           # Клиент NocoDB Data API v3 (users / food_logs / reminders)
@@ -78,6 +79,7 @@ main.py
 - `/start` (есть профиль) → «🏠 Главный экран | Сегодня» из реальных `food_logs`.
 - Главный экран idle: `show_main_menu` / `refresh_main_menu_card` ставят таймер `MAIN_IDLE_REFRESH_SEC` (15 мин); если всё ещё `menu_screen=main` и тот же `ui_message_id` — `edit_message_reply_markup` с inline «🔄 Обновить» (`CALLBACK_MAIN_REFRESH`). Клик → пересборка карточки «сегодня» на месте и новый таймер. Задачи в `_main_idle_refresh_tasks`.
 - Дневник / выгрузка / настройки / reminders — через обёртки `get_user` (кэш), `get_food_logs_*`, `set_*` (+ invalidate), `add_reminder`, … → `db_nocodb`. Из async-хендлеров — только через `run_db(...)` (`asyncio.to_thread`), чтобы urllib NocoDB не блокировал event loop.
+- Настройки → «Все уведомления: Вкл/Выкл» приостанавливает напоминания после еды, сообщения о пропущенных окнах, usage-reminder и уведомление о восстановлении после простоя. Настройки отдельных напоминаний сохраняются. Список отключений хранится в `logs/notification_settings.json` в существующем Docker-томе и загружается при старте. При очистке логов сохранять этот файл.
 - Кэш `users` в `main.py`: `_user_cache` по telegram_id; `set_*` / `set_profile` — optimistic `_patch_user_cache` / `_put_user_cache` (без лишнего GET); `invalidate_user_cache` — fallback если кэша ещё нет. Singleflight + `_user_gen` для гонок.
 - Кэш `food_logs` в `main.py`: `_food_logs_cache` по `(telegram_id, logged_date)`; `get_food_logs_for_date` — hit из RAM (копия строк), miss → GET + put; max 7 дат на юзера. Insert/update/delete — optimistic `_upsert_food_log_in_cache` / `_remove_food_log_from_cache`. `set_day_change_hour` / `set_profile` → `invalidate_food_logs_cache(user_id)` (сдвиг логических суток). Inline «🔄 Обновить» → `force=True` (свежий GET). Выгрузка `get_food_logs_range` без кэша.
 - Меньше roundtrip: `trigger_reminders_for_food` — один list + параллельные PATCH; `show_settings` — user∥reminders; toggle/delete reminder и delete food_log из FSM без ownership-GET; списки reminders/food_logs в FSM на пагинации.
@@ -89,7 +91,7 @@ main.py
 - Defer после пропуска: `defer_reminder_to_next_meal` пишет в `.reminder_pending_meal.json` (`reminder_id → user_id/time_start/min_calories/missed_on`), `is_triggered_today` не сбрасывает. `trigger_reminders_for_food` шлёт уведомление на ближайшую еду вне окна (по `min_calories`). Если до `time_start` следующего логического дня еды не было — silent expire (ничего в чат), окно снова активное.
 - Food logs retention (`food_logs_cleanup_loop`, раз в сутки / 86400 с, старт sleep 55 с): `delete_food_logs_older_than(FOOD_LOG_RETENTION_DAYS=100)` — удаляет записи с `logged_date` &lt; today_UTC−100; в лог пишет число удалённых.
 - Профиль: «🔄 Обновить данные пользователя» → `start_initial_survey`. Смена goal → пересчёт ккал через `resolve_recommended_calories` (Mifflin–St Jeor + Gemini fallback).
-- Версия бота: константа `BOT_VERSION` (`v1.0.9`) в `main.py`; Настройки → «🔩 Для разработчика» → сообщение «Версия бота: …». Письма об ошибках (`error_notify.py`) не уходят в 04:00–04:05 +05 и первые 5 минут после старта ОС.
+- Версия бота: константа `BOT_VERSION` (`v1.0.10`) в `main.py`; Настройки → «🔩 Для разработчика» → сообщение «Версия бота: …». Письма об ошибках (`error_notify.py`) не уходят в 04:00–04:05 +05 и первые 5 минут после старта ОС.
 - ReplyKeyboard / Inline / логическая дата / FAQ / SMTP feedback — без изменений UX.
 - Тарифы (`💎 Тарифы` под дневником): `show_tariffs` / `show_tariff_pay` / `kb_tariffs` / `kb_tariff_pay`; бесплатный (текст «уже активирован») / премиум → оплата 99 ₽ на 30 дней + HTML-ссылки оферта/политика (плейсхолдеры telegra.ph); «Оплатить» — заглушка + возврат в тарифы (`report_console_error` при сбое); `💬 Поддержка` → `MenuFlow.support_wait` → SMTP (`kind=support`, в письме `https://t.me/user?id=…`). 🎈 ЮKassa, картинка достоинств, реальные юрдоки, премиум в NocoDB, лимит 10 распознаваний/сутки в `food_recognition.py` — ещё нет.
 - `main()`: `setup_logging` + `install_error_email_hooks` + `attach_asyncio_error_handler` + `usage_reminder_loop` + `reminders_maintenance_loop` + `food_logs_cleanup_loop` перед polling.
